@@ -64,3 +64,35 @@ func TestBarrierLock(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+// TestBarrierUnlockMutualExclusion verifies that Unlock does not
+// release the mutual exclusion before the barrier is actually
+// unlocked. Unlock must not remove the barrier from the internal
+// map while it is still locked - otherwise a concurrent Lock
+// would create a new barrier for the same key and enter the
+// critical section while another goroutine still holds it.
+func TestBarrierUnlockMutualExclusion(t *testing.T) {
+	var (
+		b    Barrier[int]
+		held atomic.Int32
+		wg   sync.WaitGroup
+	)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < 2000; j++ {
+				b.Lock(0)
+
+				if !held.CompareAndSwap(0, 1) {
+					t.Error("Barrier allows concurrent access to the same key")
+				}
+				runtime.Gosched() // make a potential race condition more likely
+				held.Store(0)
+
+				b.Unlock(0)
+			}
+		}()
+	}
+	wg.Wait()
+}

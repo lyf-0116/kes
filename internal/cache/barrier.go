@@ -31,7 +31,33 @@ func (b *Barrier[K]) Lock(key K) { b.add(key).Lock() }
 // A Barrier is not associated with a particular goroutine.
 // It is allowed for one goroutine to lock one Barrier key
 // and then arrange for another goroutine to unlock this key.
-func (b *Barrier[K]) Unlock(key K) { b.remove(key).Unlock() }
+func (b *Barrier[K]) Unlock(key K) {
+	b.mu.Lock()
+	m, ok := b.keys[key]
+	if !ok {
+		// This is the equivalent of calling Unlock
+		// on a unlocked sync.Mutex.
+		b.mu.Unlock()
+		panic("cache: unlock of unlocked Barrier key")
+	}
+	b.mu.Unlock()
+
+	// Unlock the barrier before decrementing N and potentially
+	// removing the map entry. Otherwise, a concurrent Lock could
+	// observe no map entry, create a new barrier for the same key
+	// and enter the critical section while it is still held.
+	m.Unlock()
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	m.N--
+	if m.N == 0 {
+		// Once N reaches 0, the barrier can be removed
+		// since no goroutine is trying to acquire a lock
+		// for this key.
+		delete(b.keys, key)
+	}
+}
 
 // add adds a new barrier for the given key, if non exist,
 // or returns the existing barrier.
@@ -49,27 +75,6 @@ func (b *Barrier[K]) add(key K) *barrier {
 	}
 
 	m.N++
-	return m
-}
-
-func (b *Barrier[K]) remove(key K) *barrier {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-
-	m, ok := b.keys[key]
-	if !ok {
-		// This is the equivalent of calling Unlock
-		// on a unlocked sync.Mutex.
-		panic("cache: unlock of unlocked Barrier key")
-	}
-	m.N--
-
-	if m.N == 0 {
-		// Once N reaches 0, the barrier can be removed
-		// since no goroutine is trying to acquire a lock
-		// for this key.
-		delete(b.keys, key)
-	}
 	return m
 }
 

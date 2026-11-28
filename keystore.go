@@ -232,7 +232,21 @@ type keyCache struct {
 	// to fetch it N times given N concurrent requests.
 	// Instead, we want the first request to fetch it and
 	// all others to wait until the first is done.
+	//
+	// Create and Delete also acquire the barrier such that
+	// mutations and reads of the same key are mutually
+	// exclusive.
 	barrier cache.Barrier[string]
+
+	// generation is a mutation counter incremented on every
+	// Create/Delete. A Get that fetched a key from the key store
+	// compares the generation before caching the key. If it
+	// changed, the fetched value may be stale and gets discarded.
+	//
+	// It only detects mutations performed by this process. It
+	// cannot detect mutations by other KES instances sharing the
+	// same key store - that would require backend versioning.
+	generation atomic.Uint64
 
 	// Controls whether we treat the cache as offline
 	// cache (with different GC config).
@@ -265,25 +279,52 @@ func (c *keyCache) Create(ctx context.Context, name string, key crypto.KeyVersio
 		return err
 	}
 
+	c.barrier.Lock(name)
+	defer c.barrier.Unlock(name)
+
+	c.generation.Add(1)
 	if err = c.store.Create(ctx, name, b); err != nil {
-		if errors.Is(err, kes.ErrKeyExists) {
-			return kes.ErrKeyExists
-		}
+		return err
 	}
-	return err
+
+	// The key has been created at the key store. Any cached
+	// entry would be stale, so we replace it with the new key.
+	entry := &cacheEntry{Key: key}
+	entry.Used.Store(true)
+	c.cache.Set(name, entry)
+	return nil
 }
 
 // Delete deletes the key from the key store and removes it from the
 // cache. It may return either no error or kes.ErrKeyNotFound if no
 // such entry exists.
 func (c *keyCache) Delete(ctx context.Context, name string) error {
+	c.barrier.Lock(name)
+	defer c.barrier.Unlock(name)
+
+	// Set a tombstone first: remove any cached copy and bump the
+	// generation before deleting the key from the key store. A
+	// concurrent Get either misses the cache or discards a value
+	// it fetched before the deletion.
+	cached, ok := c.cache.Get(name)
+	c.cache.Delete(name)
+	c.generation.Add(1)
+
 	if err := c.store.Delete(ctx, name); err != nil {
 		if errors.Is(err, kes.ErrKeyNotFound) {
+			// The key does not exist at the key store. Hence,
+			// the cached copy, if any, was stale and the
+			// tombstone remains in place.
 			return err
+		}
+		// The key has not been deleted from the key store,
+		// e.g. because the key store is not reachable. Restore
+		// the cached copy such that the key remains available.
+		if ok {
+			c.cache.Set(name, cached)
 		}
 		return err
 	}
-	c.cache.Delete(name)
 	return nil
 }
 
@@ -308,32 +349,43 @@ func (c *keyCache) Get(ctx context.Context, name string) (crypto.KeyVersion, err
 	c.barrier.Lock(name)
 	defer c.barrier.Unlock(name)
 
-	// Check the cache again, a previous request might have fetched the key
-	// while we were blocked by the barrier.
-	if entry, ok := c.cache.Get(name); ok {
+	for {
+		// Check the cache again, a previous request might have
+		// fetched the key while we were blocked by the barrier.
+		if entry, ok := c.cache.Get(name); ok {
+			entry.Used.Store(true)
+			return entry.Key, nil
+		}
+
+		generation := c.generation.Load()
+
+		b, err := c.store.Get(ctx, name)
+		if err != nil {
+			if errors.Is(err, kes.ErrKeyNotFound) {
+				return crypto.KeyVersion{}, kes.ErrKeyNotFound
+			}
+			return crypto.KeyVersion{}, err
+		}
+
+		k, err := crypto.ParseKeyVersion(b)
+		if err != nil {
+			return crypto.KeyVersion{}, err
+		}
+
+		// If the key has been created or deleted while we were
+		// fetching it, the fetched value may be stale. Discard
+		// it and fetch the key again.
+		if c.generation.Load() != generation {
+			continue
+		}
+
+		entry := &cacheEntry{
+			Key: k,
+		}
 		entry.Used.Store(true)
+		c.cache.Set(name, entry)
 		return entry.Key, nil
 	}
-
-	b, err := c.store.Get(ctx, name)
-	if err != nil {
-		if errors.Is(err, kes.ErrKeyNotFound) {
-			return crypto.KeyVersion{}, kes.ErrKeyNotFound
-		}
-		return crypto.KeyVersion{}, err
-	}
-
-	k, err := crypto.ParseKeyVersion(b)
-	if err != nil {
-		return crypto.KeyVersion{}, err
-	}
-
-	entry := &cacheEntry{
-		Key: k,
-	}
-	entry.Used.Store(true)
-	c.cache.Set(name, entry)
-	return entry.Key, nil
 }
 
 // List returns the first n key names, that start with the given prefix,
